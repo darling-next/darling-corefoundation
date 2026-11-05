@@ -12,6 +12,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/syslimits.h>
+#include <sys/mount.h>
+#include <stdlib.h>
 
 extern const CFStringRef NSURLErrorKey;
 extern const CFStringRef NSFilePathErrorKey;
@@ -29,6 +31,10 @@ struct __CFURLEnumerator {
     CFArrayRef propertyKeys;
     CFMutableArrayRef urlStack;
     CFMutableArrayRef dirFileInfos;
+    struct statfs *mountedVolumes;
+    int mountedVolumeCount;
+    int nextMountedVolume;
+    CFURLRef currentMountedVolumeURL;
 };
 
 CFComparisonResult _compareFileInfo(const void *fileInfo1, const void *fileInfo2, void *context) {
@@ -39,7 +45,13 @@ CFComparisonResult _compareFileInfo(const void *fileInfo1, const void *fileInfo2
 
 static void __CFURLEnumeratorDeallocate(CFTypeRef cf) {
     struct __CFURLEnumerator *enumerator = (struct __CFURLEnumerator *)cf;
-    CFRelease(enumerator->directoryURL);
+    if (enumerator->directoryURL != NULL) {
+        CFRelease(enumerator->directoryURL);
+    }
+    if (enumerator->currentMountedVolumeURL != NULL) {
+        CFRelease(enumerator->currentMountedVolumeURL);
+    }
+    free(enumerator->mountedVolumes);
 
     if (enumerator->propertyKeys != NULL) {
         CFRelease(enumerator->propertyKeys);
@@ -222,6 +234,36 @@ CFURLEnumeratorRef CFURLEnumeratorCreateForDirectoryURL(CFAllocatorRef alloc, CF
     return (CFURLEnumeratorRef)enumerator;
 }
 
+/* The vendored Apportable implementation, current Darling upstream and sibling
+ * fork only implement directory iteration. Use the thread-safe mount snapshot
+ * API used by vendored swift-corelibs-foundation's FileManager+POSIX.swift.
+ * The snapshot is owned by the enumerator; returned URLs follow Get ownership.
+ */
+CFURLEnumeratorRef CFURLEnumeratorCreateForMountedVolumes(CFAllocatorRef alloc, CFURLEnumeratorOptions option, CFArrayRef propertyKeys) {
+    struct statfs *mounts = NULL;
+    int count = getmntinfo_r_np(&mounts, MNT_NOWAIT);
+    if (count <= 0) {
+        return NULL;
+    }
+
+    struct __CFURLEnumerator *enumerator = _CFURLEnumeratorCreate(alloc);
+    if (enumerator == NULL) {
+        free(mounts);
+        return NULL;
+    }
+    enumerator->mountedVolumes = mounts;
+    enumerator->mountedVolumeCount = count;
+    enumerator->options = option;
+    if (propertyKeys != NULL) {
+        enumerator->propertyKeys = CFArrayCreateCopy(alloc, propertyKeys);
+        if (enumerator->propertyKeys == NULL) {
+            CFRelease(enumerator);
+            return NULL;
+        }
+    }
+    return (CFURLEnumeratorRef)enumerator;
+}
+
 CFURLEnumeratorResult CFURLEnumeratorGetNextURL(CFURLEnumeratorRef enumer, CFURLRef *url, CFErrorRef *error) {
     struct __CFURLEnumerator *enumerator = (struct __CFURLEnumerator *)enumer;
     
@@ -231,6 +273,55 @@ CFURLEnumeratorResult CFURLEnumeratorGetNextURL(CFURLEnumeratorRef enumer, CFURL
 
     if (error != NULL) {
         *error = NULL;
+    }
+
+    if (enumerator->mountedVolumes != NULL) {
+        if (enumerator->currentMountedVolumeURL != NULL) {
+            CFRelease(enumerator->currentMountedVolumeURL);
+            enumerator->currentMountedVolumeURL = NULL;
+        }
+        while (enumerator->nextMountedVolume < enumerator->mountedVolumeCount) {
+            const struct statfs *mount = &enumerator->mountedVolumes[enumerator->nextMountedVolume++];
+            if ((enumerator->options & kCFURLEnumeratorSkipInvisibles) && (mount->f_flags & MNT_DONTBROWSE)) {
+                continue;
+            }
+            CFURLRef item = CFURLCreateFromFileSystemRepresentation(CFGetAllocator(enumer),
+                (const UInt8 *)mount->f_mntonname, strlen(mount->f_mntonname), true);
+            if (item == NULL) {
+                if (error != NULL) {
+                    *error = CFErrorCreate(CFGetAllocator(enumer), kCFErrorDomainPOSIX, EINVAL, NULL);
+                }
+                return kCFURLEnumeratorError;
+            }
+            if (enumerator->options & kCFURLEnumeratorGenerateFileReferenceURLs) {
+                CFErrorRef referenceError = NULL;
+                CFURLRef reference = CFURLCreateFileReferenceURL(CFGetAllocator(enumer), item, &referenceError);
+                CFRelease(item);
+                if (reference == NULL) {
+                    if (error != NULL) {
+                        *error = referenceError != NULL ? referenceError :
+                            CFErrorCreate(CFGetAllocator(enumer), kCFErrorDomainPOSIX, ENOTSUP, NULL);
+                    } else if (referenceError != NULL) {
+                        CFRelease(referenceError);
+                    }
+                    return kCFURLEnumeratorError;
+                }
+                item = reference;
+            }
+            enumerator->currentMountedVolumeURL = item;
+            if (enumerator->propertyKeys != NULL) {
+                CFDictionaryRef properties = CFURLCopyResourcePropertiesForKeys(item, enumerator->propertyKeys, error);
+                if (properties == NULL) {
+                    return kCFURLEnumeratorError;
+                }
+                CFRelease(properties);
+            }
+            if (url != NULL) {
+                *url = item;
+            }
+            return kCFURLEnumeratorSuccess;
+        }
+        return kCFURLEnumeratorEnd;
     }
 
     CFIndex count = 0;
@@ -288,10 +379,16 @@ CFURLEnumeratorResult CFURLEnumeratorGetNextURL(CFURLEnumeratorRef enumer, CFURL
 
 void CFURLEnumeratorSkipDescendents(CFURLEnumeratorRef enumer) {
     struct __CFURLEnumerator *enumerator = (struct __CFURLEnumerator *)enumer;
+    if (enumerator->mountedVolumes != NULL) {
+        return;
+    }
     enumerator->options &= ~(kCFURLEnumeratorDescendRecursively);
 }
 
 CFIndex CFURLEnumeratorGetDescendentLevel(CFURLEnumeratorRef enumerator) {
+    if (enumerator->mountedVolumes != NULL) {
+        return 0;
+    }
     if (enumerator->urlStack == NULL) {
         return 0;
     }

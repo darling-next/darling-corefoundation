@@ -106,3 +106,11 @@ invalidates its own descriptor. A retained run-loop source remains safe but
 inert after descriptor invalidation. As with other readiness APIs, callers
 must not externally close/reuse a monitored native descriptor before
 invalidating the monitor.
+
+CFURLEnumeratorCreateForMountedVolumes owns a thread-safe getmntinfo_r_np
+snapshot. It returns guest-visible volume-root URLs with Get ownership;
+retain a returned URL to keep it after advancing or releasing the enumerator.
+SkipInvisibles excludes MNT_DONTBROWSE volumes, requested resource properties
+are prefetched, and directory-recursion options do not descend into volumes.
+File-reference requests use CFURLCreateFileReferenceURL and report an error
+when stable filesystem identity is unavailable, never a disguised path URL.
