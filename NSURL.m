@@ -1037,40 +1037,71 @@ Boolean CFURLSetResourcePropertiesForKeys(CFURLRef url, CFDictionaryRef keyedPro
     return success;
 }
 
+#include "CFURLBookmark.inc"
+#include "CFURLBookmarkOperations.inc"
+#include "CFURLBookmarkFile.inc"
+
 CFDataRef CFURLCreateBookmarkDataFromFile(CFAllocatorRef allocator, CFURLRef fileURL, CFErrorRef *errorRef)
 {
-#warning TODO: FIXME
-    return NULL;
+    if (!fileURL || ![(NSURL *)fileURL isFileURL]) { bookmarkError(errorRef, 256); return NULL; }
+    NSError *failure = nil;
+    NSData *data = [NSData dataWithContentsOfURL:(NSURL *)fileURL options:0 error:&failure];
+    if (!data) {
+        if (errorRef) *errorRef = (CFErrorRef)[failure retain];
+        return NULL;
+    }
+    data = bookmarkFromAliasData(data);
+    if (!bookmarkRead(data)) { bookmarkError(errorRef, 259); return NULL; }
+    return CFDataCreate(allocator, [data bytes], [data length]);
 }
 
 Boolean CFURLWriteBookmarkDataToFile(CFDataRef bookmarkRef, CFURLRef fileURL, CFURLBookmarkFileCreationOptions options, CFErrorRef *errorRef)
 {
-#warning TODO: FIXME
-    return false;
+    return bookmarkWriteFile(bookmarkRef, fileURL, options, errorRef);
 }
 
 CFTypeRef CFURLCreateResourcePropertyForKeyFromBookmarkData(CFAllocatorRef allocator, CFStringRef resourcePropertyToReturn, CFDataRef bookmark)
 {
-#warning TODO: FIXME
-    return NULL;
+    NSDictionary *items = bookmarkRead((NSData *)bookmark);
+    return items ? bookmarkProperty(items, (NSString *)resourcePropertyToReturn) : NULL;
 }
 
 CFDictionaryRef CFURLCreateResourcePropertiesForKeysFromBookmarkData(CFAllocatorRef allocator, CFArrayRef resourcePropertiesToReturn, CFDataRef bookmark)
 {
-#warning TODO: FIXME
-    return NULL;
+    NSDictionary *items = bookmarkRead((NSData *)bookmark);
+    if (!items) return NULL;
+    CFMutableDictionaryRef result = CFDictionaryCreateMutable(allocator, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (NSString *key in (NSArray *)resourcePropertiesToReturn) {
+        CFTypeRef value = bookmarkProperty(items, key);
+        if (value) {
+            CFDictionarySetValue(result, key, value);
+            CFRelease(value);
+        }
+    }
+    return result;
 }
 
 CFURLRef CFURLCreateByResolvingBookmarkData(CFAllocatorRef allocator, CFDataRef bookmark, CFURLBookmarkResolutionOptions options, CFURLRef relativeToURL, CFArrayRef resourcePropertiesToInclude, Boolean* isStale, CFErrorRef* error)
 {
-#warning TODO: FIXME
-    return NULL;
+    return bookmarkResolve(allocator, bookmark, options, relativeToURL, resourcePropertiesToInclude, isStale, error);
 }
 
 CFDataRef CFURLCreateBookmarkData(CFAllocatorRef allocator, CFURLRef url, CFURLBookmarkCreationOptions options, CFArrayRef resourcePropertiesToInclude, CFURLRef relativeToURL, CFErrorRef *error)
 {
-#warning TODO: FIXME
-    return NULL;
+    return bookmarkCreate(allocator, url, options, resourcePropertiesToInclude, relativeToURL, error);
+}
+
+Boolean CFURLStartAccessingSecurityScopedResource(CFURLRef url)
+{
+    /* This backend cannot redeem Apple sandbox extensions and never attaches
+     * authority to resolved URLs. Ordinary filesystem access is not a scope. */
+    return false;
+}
+
+void CFURLStopAccessingSecurityScopedResource(CFURLRef url)
+{
+    /* No successful start is possible, so there is no acquired authority to
+     * release. In particular, do not pass an unredeemed token to the sandbox. */
 }
 
 Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
@@ -1080,6 +1111,16 @@ Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
 }
 
 @implementation NSURL
+
+- (BOOL)startAccessingSecurityScopedResource
+{
+    return CFURLStartAccessingSecurityScopedResource([self _cfurl]);
+}
+
+- (void)stopAccessingSecurityScopedResource
+{
+    CFURLStopAccessingSecurityScopedResource([self _cfurl]);
+}
 
 + (NSData *)bookmarkDataWithContentsOfURL:(NSURL *)bookmarkFileURL error:(NSError **)error
 {

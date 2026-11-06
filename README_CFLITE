@@ -114,3 +114,17 @@ SkipInvisibles excludes MNT_DONTBROWSE volumes, requested resource properties
 are prefetched, and directory-recursion options do not descend into volumes.
 File-reference requests use CFURLCreateFileReferenceURL and report an error
 when stable filesystem identity is unavailable, never a disguised path URL.
+
+CFURL and NSURL bookmarks use Apple's bookmark records, including Finder
+alias data forks, rather than a private persistence format. File records
+retain the actual volume UUID, file ID and creation time; a renamed object
+is resolved on its UUID-selected volume, not replaced by a new file at its
+old pathname. The bounded search uses guest directory streams, does not
+follow directory symlinks or cross filesystem boundaries, and reports an
+incomplete search instead of claiming the object is absent.
+
+Filesystem identity requires actual birth-time and volume-UUID support.
+Unavailable identity and unsupported security-scope options remain errors;
+ordinary URLs never acquire sandbox authority. Nonfile URLs round-trip
+without requiring filesystem identity. Resolution and resource extraction
+also accept native bookmark data.
